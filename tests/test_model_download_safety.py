@@ -150,6 +150,22 @@ class TestCustomModelCannotDownload(ModelDownloadSafetyTestBase):
 class ManagedModelsTestBase(ModelDownloadSafetyTestBase):
     def setUp(self):
         super().setUp()
+        # Built-in models download only what the bundled catalog lists, so
+        # these tests use their own catalog with a "builtin" model.
+        self.catalog = [
+            {
+                "name": "builtin",
+                "type": "yolov8",
+                "display_name": "Builtin",
+                "download_url": "https://example.invalid/model.zip",
+            }
+        ]
+        catalog = patch(
+            f"{MODULE}.load_model_catalog",
+            side_effect=lambda: [dict(model) for model in self.catalog],
+        )
+        catalog.start()
+        self.addCleanup(catalog.stop)
         with patch.object(ModelManager, "load_model_configs"):
             self.manager = ModelManager()
         self.models_dir = os.path.join(self.home, "anylabeling_data", "models")
@@ -248,6 +264,7 @@ class TestDownloadAndExtractGuards(ManagedModelsTestBase):
             (server.url, "file://" + server.zip_path, "ftp://127.0.0.1/model.zip")
         ):
             with self.subTest(url=url):
+                self.catalog.append({"name": f"builtin{index}", "download_url": url})
                 model_dir = os.path.join(self.models_dir, f"builtin{index}")
                 os.makedirs(model_dir)
                 config_file = self.write_yaml(
@@ -257,6 +274,37 @@ class TestDownloadAndExtractGuards(ManagedModelsTestBase):
                 )
                 self.assert_refused({"config_file": config_file}, model_dir)
         self.assertEqual(server.requests, [])
+
+    def test_refuses_managed_folder_not_in_catalog(self):
+        model_dir = os.path.join(self.models_dir, "not_in_catalog")
+        os.makedirs(model_dir)
+        config_file = self.write_yaml(
+            os.path.join(model_dir, "config.yaml"),
+            "type: yolov8\nname: builtin\ndisplay_name: X\nhas_downloaded: false\n"
+            "download_url: https://example.invalid/model.zip\n",
+        )
+        with (
+            patch(f"{MODULE}.download_file") as download,
+            self.assertRaisesRegex(ValueError, "Only built-in models"),
+        ):
+            self.manager._download_and_extract_model({"config_file": config_file})
+        download.assert_not_called()
+        self.assert_refused({"config_file": config_file}, model_dir)
+
+    def test_malformed_config_downloads_catalog_url(self):
+        config_file = self.managed_config("https://example.invalid/model.zip")
+        self.write_yaml(config_file, "- not\n- a mapping\n")
+        extracted = os.path.join(self.root, "tmp_extract", "model")
+        os.makedirs(extracted)
+        self.write_yaml(os.path.join(extracted, "config.yaml"), "name: builtin\n")
+
+        with patch.object(self.manager, "download_zip", return_value=extracted) as dl:
+            result = self.manager._download_and_extract_model(
+                {"config_file": config_file}
+            )
+
+        self.assertEqual(dl.call_args.args[1], "https://example.invalid/model.zip")
+        self.assertIs(result["has_downloaded"], True)
 
     def test_https_download_into_models_dir_still_works(self):
         config_file = self.managed_config("https://example.invalid/model.zip")

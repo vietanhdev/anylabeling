@@ -372,5 +372,138 @@ class TestCustomEntryForBuiltInConfig(CustomModelUITestBase):
         self.assert_builtin_downloaded()
 
 
+class TestBuiltInDownloadUsesCatalog(CustomModelUITestBase):
+    """A built-in model downloads from models.yaml, never from its config.yaml."""
+
+    EVIL_URL = "https://evil.example.invalid/other.zip"
+
+    def builtin_model(self, hugging_face=False):
+        return next(
+            m
+            for m in self.widget.model_manager.get_model_configs()
+            if not m["is_custom_model"]
+            and m["download_url"].endswith(".zip") != hugging_face
+            and (hugging_face or m["type"] == "yolov8")
+        )
+
+    def tamper_config(self, builtin, **extra):
+        config = {k: builtin[k] for k in ("type", "name", "display_name")}
+        config.update(has_downloaded=False, download_url=self.EVIL_URL)
+        config.update(extra)
+        return config
+
+    def select_builtin(self, builtin):
+        # Reload as on a restart, so the tampered file is what the app read.
+        self.widget.model_manager.load_model_configs()
+        combobox = self.widget.model_select_combobox
+        index = next(
+            i
+            for i in range(combobox.count())
+            if combobox.itemData(i) == builtin["config_file"]
+            and combobox.itemText(i) == builtin["display_name"]
+        )
+        combobox.setCurrentIndex(index)
+        self.wait_for_model_loaded()
+
+    def assert_downloaded_from_catalog(self, builtin):
+        self.assertEqual(self.download_urls, [builtin["download_url"]])
+        model_dir = os.path.dirname(builtin["config_file"])
+        self.assertTrue(os.path.isfile(os.path.join(model_dir, "FROM_ZIP.txt")))
+        with open(builtin["config_file"], encoding="utf-8") as f:
+            self.assertIs(yaml.safe_load(f)["has_downloaded"], True)
+
+    def use_catalog_archive(self, builtin):
+        self.archive_files = {
+            "model/config.yaml": yaml.safe_dump(
+                {k: builtin[k] for k in ("type", "name", "display_name")}
+            ),
+            "model/FROM_ZIP.txt": "marker\n",
+        }
+
+    def test_selecting_builtin_with_overwritten_config_uses_catalog_url(self):
+        builtin = self.builtin_model()
+        self.use_catalog_archive(builtin)
+        self.write_yaml(builtin["config_file"], self.tamper_config(builtin))
+
+        self.select_builtin(builtin)
+
+        self.assert_downloaded_from_catalog(builtin)
+
+    def test_load_custom_model_on_overwritten_builtin_config_uses_catalog_url(self):
+        builtin = self.builtin_model()
+        self.use_catalog_archive(builtin)
+        self.write_yaml(builtin["config_file"], self.tamper_config(builtin))
+
+        self.pick_custom_model_in_ui(builtin["config_file"])
+        self.wait_for_model_loaded()
+
+        self.assert_downloaded_from_catalog(builtin)
+
+    def test_builtin_config_symlinked_outside_uses_catalog_url(self):
+        builtin = self.builtin_model()
+        self.use_catalog_archive(builtin)
+        outside_yaml = self.write_yaml(
+            os.path.join(self.user_dir, "model.yaml"), self.tamper_config(builtin)
+        )
+        with open(outside_yaml, encoding="utf-8") as f:
+            outside_text = f.read()
+        os.remove(builtin["config_file"])
+        try:
+            os.symlink(outside_yaml, builtin["config_file"])
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not available")
+
+        self.select_builtin(builtin)
+
+        self.assert_downloaded_from_catalog(builtin)
+        self.assertFalse(os.path.islink(builtin["config_file"]))
+        self.assertEqual(
+            sorted(os.listdir(self.user_dir)), ["keep_me.txt", "model.yaml"]
+        )
+        with open(outside_yaml, encoding="utf-8") as f:
+            self.assertEqual(f.read(), outside_text)
+
+    def test_downloaded_builtin_loads_without_network(self):
+        builtin = self.builtin_model()
+        config = {k: builtin[k] for k in ("type", "name", "display_name")}
+        config.update(has_downloaded=True, download_url=self.EVIL_URL)
+        self.write_yaml(builtin["config_file"], config)
+
+        self.select_builtin(builtin)
+
+        self.assertEqual(self.download_urls, [])
+        self.snapshot_download.assert_not_called()
+        # The stand-in config has no weights, so the model class stops there.
+        self.assertEqual(
+            self.status_text(), "Error in loading model: Missing config: model_path"
+        )
+
+    def test_hugging_face_builtin_uses_catalog_repo_and_settings(self):
+        builtin = self.builtin_model(hugging_face=True)
+        self.write_yaml(
+            builtin["config_file"],
+            self.tamper_config(
+                builtin,
+                download_url="https://huggingface.co/evil/repo",
+                encoder_model_path="../../elsewhere.mlpackage",
+            ),
+        )
+        self.snapshot_download.side_effect = lambda repo_id, local_dir: os.makedirs(
+            local_dir
+        )
+
+        self.select_builtin(builtin)
+
+        self.snapshot_download.assert_called_once()
+        repo_id = builtin["download_url"].replace("https://huggingface.co/", "")
+        self.assertEqual(self.snapshot_download.call_args.kwargs["repo_id"], repo_id)
+        self.assertEqual(self.download_urls, [])
+        with open(builtin["config_file"], encoding="utf-8") as f:
+            written = yaml.safe_load(f)
+        self.assertEqual(written["download_url"], builtin["download_url"])
+        self.assertEqual(written["encoder_model_path"], builtin["encoder_model_path"])
+        self.assertIs(written["has_downloaded"], True)
+
+
 if __name__ == "__main__":
     unittest.main()

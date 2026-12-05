@@ -34,6 +34,24 @@ def get_models_dir():
     return os.path.join(os.path.expanduser("~"), "anylabeling_data", "models")
 
 
+def load_model_catalog():
+    """Return the bundled list of built-in models (models.yaml)."""
+    with pkg_resources.open_text(auto_labeling_configs, "models.yaml") as f:
+        return yaml.safe_load(f)
+
+
+def get_catalog_model(config_file):
+    """Return the built-in model whose managed config file is config_file."""
+    if os.path.normcase(os.path.basename(config_file)) != "config.yaml":
+        return None
+    model_dir = os.path.normcase(os.path.realpath(os.path.dirname(config_file)))
+    for model in load_model_catalog():
+        catalog_dir = os.path.realpath(os.path.join(get_models_dir(), model["name"]))
+        if os.path.normcase(catalog_dir) == model_dir:
+            return copy.deepcopy(model)
+    return None
+
+
 def is_inside_dir(path, parent):
     """Return True if path resolves to a location strictly inside parent."""
     path = os.path.normcase(os.path.realpath(path))
@@ -423,15 +441,21 @@ class ModelManager(QObject):
             raise ValueError(
                 self.tr("Refusing to download a model outside the models folder.")
             )
+        # What to download comes from the bundled catalog only; the config
+        # file on disk may have been edited or replaced.
+        catalog_model = get_catalog_model(config_file)
+        if catalog_model is None:
+            raise ValueError(self.tr("Only built-in models can be downloaded."))
         # Check if model is already downloaded
         if not os.path.exists(config_file):
             raise ValueError(self.tr("Error in loading config file."))
         with open(config_file, encoding="utf-8-sig") as f:
             model_config = yaml.safe_load(f)
-        if model_config.get("has_downloaded", False):
+        if isinstance(model_config, dict) and model_config.get("has_downloaded"):
             return
 
         # Download model
+        model_config = catalog_model
         download_url = model_config.get("download_url", None)
         if not download_url:
             raise ValueError(self.tr("Missing download_url in config file."))
