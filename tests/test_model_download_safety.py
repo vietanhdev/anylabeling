@@ -6,20 +6,29 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
 import zipfile
 from unittest.mock import MagicMock, patch
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from anylabeling.services.auto_labeling.model_manager import ModelManager
+from anylabeling.services.auto_labeling.model_manager import (
+    HttpsOnlyRedirectHandler,
+    ModelManager,
+    download_file,
+)
 
 MODULE = "anylabeling.services.auto_labeling.model_manager"
 
 
 class _LoopbackZipServer:
-    """Serve one benign model ZIP on 127.0.0.1 and record requests."""
+    """Serve one benign model ZIP on 127.0.0.1 and record requests.
 
-    def __init__(self, root):
+    Paths in redirects answer with a 302 to the mapped location.
+    """
+
+    def __init__(self, root, redirects=None):
         self.serve_dir = os.path.join(root, "serve")
         os.makedirs(self.serve_dir)
         self.zip_path = os.path.join(self.serve_dir, "model.zip")
@@ -31,8 +40,19 @@ class _LoopbackZipServer:
             archive.writestr("model/FROM_ZIP.txt", "marker\n")
         self.requests = []
         requests = self.requests
+        if redirects is None:
+            redirects = {}
 
         class Handler(http.server.SimpleHTTPRequestHandler):
+            def do_GET(self):
+                if self.path in redirects:
+                    self.send_response(302)
+                    self.send_header("Location", redirects[self.path])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                super().do_GET()
+
             def log_message(self, fmt, *args):
                 requests.append(self.path)
 
@@ -42,7 +62,8 @@ class _LoopbackZipServer:
         )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/model.zip"
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.url = f"{self.base_url}/model.zip"
 
     def close(self):
         self.server.shutdown()
@@ -143,12 +164,12 @@ class TestDownloadAndExtractGuards(ModelDownloadSafetyTestBase):
 
     def assert_refused(self, model_config, folder, server=None):
         with (
-            patch("urllib.request.urlretrieve") as urlretrieve,
+            patch(f"{MODULE}.download_file") as download,
             patch(f"{MODULE}.snapshot_download") as snapshot_download,
         ):
             with self.assertRaises(ValueError):
                 self.manager._download_and_extract_model(model_config)
-        urlretrieve.assert_not_called()
+        download.assert_not_called()
         snapshot_download.assert_not_called()
         self.assertTrue(os.path.isfile(os.path.join(folder, "config.yaml")))
         self.assertFalse(os.path.exists(os.path.join(folder, "FROM_ZIP.txt")))
@@ -242,6 +263,72 @@ class TestDownloadAndExtractGuards(ModelDownloadSafetyTestBase):
         self.assertTrue(
             os.path.isfile(os.path.join(os.path.dirname(config_file), "m.onnx"))
         )
+
+
+class TestDownloadFileRedirects(ModelDownloadSafetyTestBase):
+    def test_refuses_redirect_to_http(self):
+        redirects = {}
+        server = _LoopbackZipServer(self.root, redirects)
+        self.addCleanup(server.close)
+        redirects["/start"] = server.url  # plain http on the same server
+        target = os.path.join(self.root, "download.zip")
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            download_file(f"{server.base_url}/start", target)
+
+        self.assertEqual(caught.exception.code, 302)
+        self.assertIn("non-https", str(caught.exception))
+
+        # The http target was never fetched.
+        self.assertEqual(server.requests, ["/start"])
+
+    def test_download_zip_reports_refused_redirect(self):
+        redirects = {}
+        server = _LoopbackZipServer(self.root, redirects)
+        self.addCleanup(server.close)
+        redirects["/start.zip"] = server.url
+        with patch.object(ModelManager, "load_model_configs"):
+            manager = ModelManager()
+        statuses = []
+        manager.new_model_status.connect(statuses.append)
+        tmp_dir = os.path.join(self.root, "tmp")
+        os.makedirs(tmp_dir)
+
+        result = manager.download_zip(tmp_dir, f"{server.base_url}/start.zip")
+
+        self.assertIsNone(result)
+        self.assertEqual(server.requests, ["/start.zip"])
+        self.assertEqual(
+            statuses[-1], f"Could not download {server.base_url}/start.zip"
+        )
+        self.assertFalse(os.path.exists(os.path.join(tmp_dir, "extract")))
+
+    def test_follows_redirect_to_https(self):
+        request = urllib.request.Request("https://example.invalid/a.zip")
+        handler = HttpsOnlyRedirectHandler()
+        new_request = handler.redirect_request(
+            request, None, 302, "Found", {}, "https://cdn.example.invalid/a.zip"
+        )
+        self.assertEqual(new_request.full_url, "https://cdn.example.invalid/a.zip")
+        for target in ("http://cdn.example.invalid/a.zip", "file:///etc/passwd"):
+            with self.subTest(target=target):
+                with self.assertRaises(urllib.error.HTTPError):
+                    handler.redirect_request(request, None, 302, "Found", {}, target)
+
+    def test_downloads_file_and_reports_progress(self):
+        server = _LoopbackZipServer(self.root)
+        self.addCleanup(server.close)
+        target = os.path.join(self.root, "download.zip")
+        progress = []
+
+        download_file(server.url, target, reporthook=lambda *a: progress.append(a))
+
+        with open(server.zip_path, "rb") as expected, open(target, "rb") as actual:
+            self.assertEqual(actual.read(), expected.read())
+        size = os.path.getsize(server.zip_path)
+        self.assertEqual(progress[0], (0, 8192, size))
+        self.assertEqual(progress[-1][2], size)
+        self.assertGreaterEqual(progress[-1][0] * progress[-1][1], size)
 
 
 if __name__ == "__main__":

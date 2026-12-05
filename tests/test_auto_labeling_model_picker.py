@@ -88,10 +88,9 @@ class CustomModelUITestBase(unittest.TestCase):
         self.download_urls = []
         self.archive_files = {"model/config.yaml": "name: from_zip\n"}
 
-        def fake_urlretrieve(url, filename, reporthook=None):
+        def fake_download_file(url, filename, reporthook=None):
             self.download_urls.append(url)
             _write_zip(filename, self.archive_files)
-            return filename, None
 
         self.message_boxes = []
 
@@ -100,7 +99,9 @@ class CustomModelUITestBase(unittest.TestCase):
             return QtWidgets.QMessageBox.StandardButton.Ok
 
         for patcher in (
-            mock.patch("urllib.request.urlretrieve", side_effect=fake_urlretrieve),
+            mock.patch(
+                f"{MANAGER_MODULE}.download_file", side_effect=fake_download_file
+            ),
             mock.patch(f"{MANAGER_MODULE}.snapshot_download"),
             mock.patch.object(QtWidgets.QMessageBox, "exec", fake_message_box),
             mock.patch.object(QtWidgets.QMessageBox, "critical", fake_message_box),

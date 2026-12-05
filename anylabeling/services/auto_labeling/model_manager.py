@@ -7,6 +7,7 @@ import shutil
 import ssl
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -41,6 +42,33 @@ def is_inside_dir(path, parent):
         return path != parent and os.path.commonpath([path, parent]) == parent
     except ValueError:  # Different drives on Windows
         return False
+
+
+class HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only when the new location is https."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
+            raise urllib.error.HTTPError(
+                newurl, code, "Refusing redirect to a non-https URL", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_file(url, filename, reporthook=None):
+    """Download url to filename like urlretrieve, following https redirects only."""
+    opener = urllib.request.build_opener(HttpsOnlyRedirectHandler)
+    block_size = 8 * 1024
+    with opener.open(url) as response, open(filename, "wb") as f:
+        total_size = int(response.headers.get("Content-Length", -1))
+        count = 0
+        if reporthook:
+            reporthook(count, block_size, total_size)
+        while chunk := response.read(block_size):
+            f.write(chunk)
+            count += 1
+            if reporthook:
+                reporthook(count, block_size, total_size)
 
 
 class ModelManager(QObject):
@@ -344,9 +372,7 @@ class ModelManager(QObject):
                     ).format(download_url=ellipsis_download_url, percent=percent)
                 )
 
-            urllib.request.urlretrieve(
-                download_url, zip_model_path, reporthook=_progress
-            )
+            download_file(download_url, zip_model_path, reporthook=_progress)
         except Exception as e:  # noqa
             print(f"Could not download {download_url}: {e}")
             self.new_model_status.emit(f"Could not download {download_url}")
