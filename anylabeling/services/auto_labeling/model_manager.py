@@ -121,6 +121,11 @@ class ModelManager(QObject):
                     os.path.abspath(config_file)
                 )
                 model_config["is_custom_model"] = model.get("is_custom_model", False)
+                # A custom model YAML is user-supplied and must not be able to
+                # opt itself into the download flow, which replaces the
+                # folder that holds the config file.
+                if model_config["is_custom_model"]:
+                    model_config["has_downloaded"] = True
             model_configs.append(model_config)
 
         # Sort by last used
@@ -421,7 +426,8 @@ class ModelManager(QObject):
             # Download, extract, and initialize under one error boundary. An
             # invalid archive or partially downloaded model must not escape the
             # Qt worker slot and strand its thread.
-            if not model_config.get("has_downloaded", True):
+            is_custom_model = model_config.get("is_custom_model", False)
+            if not is_custom_model and not model_config.get("has_downloaded", True):
                 model_config = self._download_and_extract_model(model_config)
                 if model_config is None:
                     return
