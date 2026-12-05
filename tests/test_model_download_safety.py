@@ -124,5 +124,125 @@ class TestCustomModelCannotDownload(ModelDownloadSafetyTestBase):
         self.assertIsNotNone(result)
 
 
+class TestDownloadAndExtractGuards(ModelDownloadSafetyTestBase):
+    def setUp(self):
+        super().setUp()
+        with patch.object(ModelManager, "load_model_configs"):
+            self.manager = ModelManager()
+        self.models_dir = os.path.join(self.home, "anylabeling_data", "models")
+        os.makedirs(self.models_dir)
+
+    def managed_config(self, download_url):
+        model_dir = os.path.join(self.models_dir, "builtin")
+        os.makedirs(model_dir)
+        return self.write_yaml(
+            os.path.join(model_dir, "config.yaml"),
+            "type: yolov8\nname: builtin\ndisplay_name: Builtin\n"
+            f"has_downloaded: false\ndownload_url: {download_url}\n",
+        )
+
+    def assert_refused(self, model_config, folder, server=None):
+        with (
+            patch("urllib.request.urlretrieve") as urlretrieve,
+            patch(f"{MODULE}.snapshot_download") as snapshot_download,
+        ):
+            with self.assertRaises(ValueError):
+                self.manager._download_and_extract_model(model_config)
+        urlretrieve.assert_not_called()
+        snapshot_download.assert_not_called()
+        self.assertTrue(os.path.isfile(os.path.join(folder, "config.yaml")))
+        self.assertFalse(os.path.exists(os.path.join(folder, "FROM_ZIP.txt")))
+
+    def test_refuses_folder_outside_models_dir(self):
+        config_file = self.write_yaml(
+            os.path.join(self.user_dir, "config.yaml"),
+            "type: yolov8\nname: x\ndisplay_name: X\nhas_downloaded: false\n"
+            "download_url: https://example.invalid/model.zip\n",
+        )
+        for path in (
+            config_file,
+            os.path.join(
+                self.models_dir, "..", "..", "..", "user_folder", "config.yaml"
+            ),
+        ):
+            with self.subTest(path=path):
+                self.assert_refused({"config_file": path}, self.user_dir)
+                self.assertTrue(os.path.isfile(self.decoy))
+
+    def test_refuses_models_dir_itself(self):
+        self.write_yaml(
+            os.path.join(self.models_dir, "config.yaml"),
+            "name: x\nhas_downloaded: false\n"
+            "download_url: https://example.invalid/model.zip\n",
+        )
+        self.assert_refused(
+            {"config_file": os.path.join(self.models_dir, "config.yaml")},
+            self.models_dir,
+        )
+
+    def test_refuses_symlink_out_of_models_dir(self):
+        self.write_yaml(
+            os.path.join(self.user_dir, "config.yaml"),
+            "name: x\nhas_downloaded: false\n"
+            "download_url: https://example.invalid/model.zip\n",
+        )
+        link = os.path.join(self.models_dir, "linked")
+        try:
+            os.symlink(self.user_dir, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not available")
+        self.assert_refused(
+            {"config_file": os.path.join(link, "config.yaml")}, self.user_dir
+        )
+        self.assertTrue(os.path.isfile(self.decoy))
+
+    def test_refuses_custom_model(self):
+        config_file = self.managed_config("https://example.invalid/model.zip")
+        self.assert_refused(
+            {"config_file": config_file, "is_custom_model": True},
+            os.path.dirname(config_file),
+        )
+
+    def test_refuses_non_https_urls(self):
+        server = _LoopbackZipServer(self.root)
+        self.addCleanup(server.close)
+        for index, url in enumerate(
+            (server.url, "file://" + server.zip_path, "ftp://127.0.0.1/model.zip")
+        ):
+            with self.subTest(url=url):
+                model_dir = os.path.join(self.models_dir, f"builtin{index}")
+                os.makedirs(model_dir)
+                config_file = self.write_yaml(
+                    os.path.join(model_dir, "config.yaml"),
+                    "type: yolov8\nname: builtin\ndisplay_name: Builtin\n"
+                    f"has_downloaded: false\ndownload_url: {url}\n",
+                )
+                self.assert_refused({"config_file": config_file}, model_dir)
+        self.assertEqual(server.requests, [])
+
+    def test_https_download_into_models_dir_still_works(self):
+        config_file = self.managed_config("https://example.invalid/model.zip")
+        extracted = os.path.join(self.root, "tmp_extract", "model")
+        os.makedirs(extracted)
+        self.write_yaml(
+            os.path.join(extracted, "config.yaml"),
+            "type: yolov8\nname: builtin\ndisplay_name: Builtin\nmodel_path: m.onnx\n",
+        )
+        self.write_yaml(os.path.join(extracted, "m.onnx"), "weights")
+
+        with patch.object(self.manager, "download_zip", return_value=extracted) as dl:
+            result = self.manager._download_and_extract_model(
+                {"config_file": config_file}
+            )
+
+        dl.assert_called_once()
+        self.assertEqual(dl.call_args.args[1], "https://example.invalid/model.zip")
+        self.assertIs(result["has_downloaded"], True)
+        self.assertEqual(result["config_file"], config_file)
+        self.assertTrue(
+            os.path.isfile(os.path.join(os.path.dirname(config_file), "m.onnx"))
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

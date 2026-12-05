@@ -7,6 +7,7 @@ import shutil
 import ssl
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 from threading import Lock
@@ -25,6 +26,21 @@ from .registry import ModelRegistry
 ssl._create_default_https_context = (
     ssl._create_unverified_context
 )  # Prevent issue when downloading models behind a proxy
+
+
+def get_models_dir():
+    """Return the folder that holds downloaded built-in models."""
+    return os.path.join(os.path.expanduser("~"), "anylabeling_data", "models")
+
+
+def is_inside_dir(path, parent):
+    """Return True if path resolves to a location strictly inside parent."""
+    path = os.path.normcase(os.path.realpath(path))
+    parent = os.path.normcase(os.path.realpath(parent))
+    try:
+        return path != parent and os.path.commonpath([path, parent]) == parent
+    except ValueError:  # Different drives on Windows
+        return False
 
 
 class ModelManager(QObject):
@@ -70,10 +86,7 @@ class ModelManager(QObject):
 
             # Check downloaded
             for model in model_list:
-                home_dir = os.path.expanduser("~")
-                model_download_path = os.path.join(
-                    home_dir, "anylabeling_data", "models", model["name"]
-                )
+                model_download_path = os.path.join(get_models_dir(), model["name"])
                 pathlib.Path(model_download_path).mkdir(parents=True, exist_ok=True)
                 config_file = os.path.join(model_download_path, "config.yaml")
                 model["config_file"] = config_file
@@ -370,6 +383,14 @@ class ModelManager(QObject):
         """Download and extract a model from model config"""
         config_file = model_config["config_file"]
         extract_dir = os.path.dirname(config_file)
+        # The folder below is deleted and replaced, so only built-in models
+        # stored in the managed models folder may be downloaded.
+        if model_config.get("is_custom_model", False):
+            raise ValueError(self.tr("Custom models cannot be downloaded."))
+        if not is_inside_dir(extract_dir, get_models_dir()):
+            raise ValueError(
+                self.tr("Refusing to download a model outside the models folder.")
+            )
         # Check if model is already downloaded
         if not os.path.exists(config_file):
             raise ValueError(self.tr("Error in loading config file."))
@@ -382,6 +403,11 @@ class ModelManager(QObject):
         download_url = model_config.get("download_url", None)
         if not download_url:
             raise ValueError(self.tr("Missing download_url in config file."))
+        if (
+            not isinstance(download_url, str)
+            or urllib.parse.urlsplit(download_url).scheme.lower() != "https"
+        ):
+            raise ValueError(self.tr("Model download_url must use https://."))
 
         tmp_dir = tempfile.mkdtemp()
         model_folder = None
