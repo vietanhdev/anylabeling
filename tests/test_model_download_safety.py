@@ -23,6 +23,13 @@ from anylabeling.services.auto_labeling.model_manager import (
 
 MODULE = "anylabeling.services.auto_labeling.model_manager"
 
+# Messages of the guards in _download_and_extract_model(), so each test
+# proves the guard it is about rather than any ValueError.
+CUSTOM = "Custom models cannot be downloaded"
+OUTSIDE = "outside the models folder"
+NOT_IN_CATALOG = "Only built-in models can be downloaded"
+NOT_HTTPS = "must use https"
+
 
 class _LoopbackZipServer:
     """Serve one benign model ZIP on 127.0.0.1 and record requests.
@@ -180,17 +187,25 @@ class ManagedModelsTestBase(ModelDownloadSafetyTestBase):
             f"has_downloaded: false\ndownload_url: {download_url}\n",
         )
 
-    def assert_refused(self, model_config, folder, server=None):
+    def register_in_catalog(self, folder):
+        """Name folder in the test catalog, so only containment can refuse it."""
+        name = os.path.relpath(folder, self.models_dir)
+        self.catalog.append(
+            {"name": name, "download_url": "https://example.invalid/model.zip"}
+        )
+
+    def assert_refused(self, model_config, folder, message):
+        before = sorted(os.listdir(folder))
         with (
             patch(f"{MODULE}.download_file") as download,
             patch(f"{MODULE}.snapshot_download") as snapshot_download,
         ):
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, message):
                 self.manager._download_and_extract_model(model_config)
         download.assert_not_called()
         snapshot_download.assert_not_called()
         self.assertTrue(os.path.isfile(os.path.join(folder, "config.yaml")))
-        self.assertFalse(os.path.exists(os.path.join(folder, "FROM_ZIP.txt")))
+        self.assertEqual(sorted(os.listdir(folder)), before)
 
 
 class TestDownloadAndExtractGuards(ManagedModelsTestBase):
@@ -200,6 +215,7 @@ class TestDownloadAndExtractGuards(ManagedModelsTestBase):
             "type: yolov8\nname: x\ndisplay_name: X\nhas_downloaded: false\n"
             "download_url: https://example.invalid/model.zip\n",
         )
+        self.register_in_catalog(self.user_dir)
         for path in (
             config_file,
             os.path.join(
@@ -207,7 +223,7 @@ class TestDownloadAndExtractGuards(ManagedModelsTestBase):
             ),
         ):
             with self.subTest(path=path):
-                self.assert_refused({"config_file": path}, self.user_dir)
+                self.assert_refused({"config_file": path}, self.user_dir, OUTSIDE)
                 self.assertTrue(os.path.isfile(self.decoy))
 
     def test_refuses_sibling_folder_with_models_prefix(self):
@@ -216,12 +232,13 @@ class TestDownloadAndExtractGuards(ManagedModelsTestBase):
         for folder in (sibling, os.path.join(sibling, "builtin")):
             with self.subTest(folder=folder):
                 os.makedirs(folder, exist_ok=True)
+                self.register_in_catalog(folder)
                 config_file = self.write_yaml(
                     os.path.join(folder, "config.yaml"),
                     "name: x\nhas_downloaded: false\n"
                     "download_url: https://example.invalid/model.zip\n",
                 )
-                self.assert_refused({"config_file": config_file}, folder)
+                self.assert_refused({"config_file": config_file}, folder, OUTSIDE)
 
     def test_refuses_models_dir_itself(self):
         self.write_yaml(
@@ -229,9 +246,11 @@ class TestDownloadAndExtractGuards(ManagedModelsTestBase):
             "name: x\nhas_downloaded: false\n"
             "download_url: https://example.invalid/model.zip\n",
         )
+        self.register_in_catalog(self.models_dir)
         self.assert_refused(
             {"config_file": os.path.join(self.models_dir, "config.yaml")},
             self.models_dir,
+            OUTSIDE,
         )
 
     def test_refuses_symlink_out_of_models_dir(self):
@@ -245,16 +264,37 @@ class TestDownloadAndExtractGuards(ManagedModelsTestBase):
             os.symlink(self.user_dir, link, target_is_directory=True)
         except (OSError, NotImplementedError):
             self.skipTest("symlinks are not available")
+        self.register_in_catalog(link)
         self.assert_refused(
-            {"config_file": os.path.join(link, "config.yaml")}, self.user_dir
+            {"config_file": os.path.join(link, "config.yaml")}, self.user_dir, OUTSIDE
         )
         self.assertTrue(os.path.isfile(self.decoy))
+
+    def test_refuses_catalog_model_folder_symlinked_outside(self):
+        # get_catalog_model() matches this folder (both sides resolve to
+        # the same real path), so only the containment check refuses it.
+        self.write_yaml(
+            os.path.join(self.user_dir, "config.yaml"),
+            "name: builtin\nhas_downloaded: false\n"
+            "download_url: https://example.invalid/model.zip\n",
+        )
+        link = os.path.join(self.models_dir, "builtin")
+        try:
+            os.symlink(self.user_dir, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not available")
+        self.assert_refused(
+            {"config_file": os.path.join(link, "config.yaml")}, self.user_dir, OUTSIDE
+        )
+        self.assertTrue(os.path.isfile(self.decoy))
+        self.assertTrue(os.path.islink(link))
 
     def test_refuses_custom_model(self):
         config_file = self.managed_config("https://example.invalid/model.zip")
         self.assert_refused(
             {"config_file": config_file, "is_custom_model": True},
             os.path.dirname(config_file),
+            CUSTOM,
         )
 
     def test_refuses_non_https_urls(self):
@@ -272,7 +312,7 @@ class TestDownloadAndExtractGuards(ManagedModelsTestBase):
                     "type: yolov8\nname: builtin\ndisplay_name: Builtin\n"
                     f"has_downloaded: false\ndownload_url: {url}\n",
                 )
-                self.assert_refused({"config_file": config_file}, model_dir)
+                self.assert_refused({"config_file": config_file}, model_dir, NOT_HTTPS)
         self.assertEqual(server.requests, [])
 
     def test_refuses_managed_folder_not_in_catalog(self):
@@ -285,11 +325,11 @@ class TestDownloadAndExtractGuards(ManagedModelsTestBase):
         )
         with (
             patch(f"{MODULE}.download_file") as download,
-            self.assertRaisesRegex(ValueError, "Only built-in models"),
+            self.assertRaisesRegex(ValueError, NOT_IN_CATALOG),
         ):
             self.manager._download_and_extract_model({"config_file": config_file})
         download.assert_not_called()
-        self.assert_refused({"config_file": config_file}, model_dir)
+        self.assert_refused({"config_file": config_file}, model_dir, NOT_IN_CATALOG)
 
     def test_malformed_config_downloads_catalog_url(self):
         config_file = self.managed_config("https://example.invalid/model.zip")
@@ -333,21 +373,11 @@ class TestDownloadAndExtractGuards(ManagedModelsTestBase):
 class TestModelsDirContainmentAcrossPlatforms(ManagedModelsTestBase):
     """Containment checks that depend on how each OS spells paths."""
 
-    OUTSIDE = "outside the models folder"
-
     def assert_refused_as_outside(self, config_file, folder):
-        before = sorted(os.listdir(folder))
-        with (
-            patch(f"{MODULE}.download_file") as download,
-            patch(f"{MODULE}.snapshot_download") as snapshot_download,
-        ):
-            with self.assertRaisesRegex(ValueError, self.OUTSIDE):
-                self.manager._download_and_extract_model({"config_file": config_file})
-        download.assert_not_called()
-        snapshot_download.assert_not_called()
-        self.assertEqual(sorted(os.listdir(folder)), before)
+        self.assert_refused({"config_file": config_file}, folder, OUTSIDE)
 
     def write_outside_config(self):
+        self.register_in_catalog(self.user_dir)
         return self.write_yaml(
             os.path.join(self.user_dir, "config.yaml"),
             "name: x\nhas_downloaded: false\n"
@@ -414,7 +444,7 @@ class TestModelsDirContainmentAcrossPlatforms(ManagedModelsTestBase):
         self.assertFalse(is_inside_dir(other_dir, get_models_dir()))
         with (
             patch(f"{MODULE}.download_file") as download,
-            self.assertRaisesRegex(ValueError, self.OUTSIDE),
+            self.assertRaisesRegex(ValueError, OUTSIDE),
         ):
             self.manager._download_and_extract_model(
                 {"config_file": other_dir + "\\config.yaml"}
