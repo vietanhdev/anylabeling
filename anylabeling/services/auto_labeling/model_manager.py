@@ -7,6 +7,8 @@ import shutil
 import ssl
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from threading import Lock
@@ -25,6 +27,66 @@ from .registry import ModelRegistry
 ssl._create_default_https_context = (
     ssl._create_unverified_context
 )  # Prevent issue when downloading models behind a proxy
+
+
+def get_models_dir():
+    """Return the folder that holds downloaded built-in models."""
+    return os.path.join(os.path.expanduser("~"), "anylabeling_data", "models")
+
+
+def load_model_catalog():
+    """Return the bundled list of built-in models (models.yaml)."""
+    with pkg_resources.open_text(auto_labeling_configs, "models.yaml") as f:
+        return yaml.safe_load(f)
+
+
+def get_catalog_model(config_file):
+    """Return the built-in model whose managed config file is config_file."""
+    if os.path.normcase(os.path.basename(config_file)) != "config.yaml":
+        return None
+    model_dir = os.path.normcase(os.path.realpath(os.path.dirname(config_file)))
+    for model in load_model_catalog():
+        catalog_dir = os.path.realpath(os.path.join(get_models_dir(), model["name"]))
+        if os.path.normcase(catalog_dir) == model_dir:
+            return copy.deepcopy(model)
+    return None
+
+
+def is_inside_dir(path, parent):
+    """Return True if path resolves to a location strictly inside parent."""
+    path = os.path.normcase(os.path.realpath(path))
+    parent = os.path.normcase(os.path.realpath(parent))
+    try:
+        return path != parent and os.path.commonpath([path, parent]) == parent
+    except ValueError:  # Different drives on Windows
+        return False
+
+
+class HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only when the new location is https."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
+            raise urllib.error.HTTPError(
+                newurl, code, "Refusing redirect to a non-https URL", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_file(url, filename, reporthook=None):
+    """Download url to filename like urlretrieve, following https redirects only."""
+    opener = urllib.request.build_opener(HttpsOnlyRedirectHandler)
+    block_size = 8 * 1024
+    with opener.open(url) as response, open(filename, "wb") as f:
+        total_size = int(response.headers.get("Content-Length", -1))
+        count = 0
+        if reporthook:
+            reporthook(count, block_size, total_size)
+        while chunk := response.read(block_size):
+            f.write(chunk)
+            count += 1
+            if reporthook:
+                reporthook(count, block_size, total_size)
 
 
 class ModelManager(QObject):
@@ -70,10 +132,7 @@ class ModelManager(QObject):
 
             # Check downloaded
             for model in model_list:
-                home_dir = os.path.expanduser("~")
-                model_download_path = os.path.join(
-                    home_dir, "anylabeling_data", "models", model["name"]
-                )
+                model_download_path = os.path.join(get_models_dir(), model["name"])
                 pathlib.Path(model_download_path).mkdir(parents=True, exist_ok=True)
                 config_file = os.path.join(model_download_path, "config.yaml")
                 model["config_file"] = config_file
@@ -121,6 +180,11 @@ class ModelManager(QObject):
                     os.path.abspath(config_file)
                 )
                 model_config["is_custom_model"] = model.get("is_custom_model", False)
+                # A custom model YAML is user-supplied and must not be able to
+                # opt itself into the download flow, which replaces the
+                # folder that holds the config file.
+                if model_config["is_custom_model"]:
+                    model_config["has_downloaded"] = True
             model_configs.append(model_config)
 
         # Sort by last used
@@ -270,12 +334,18 @@ class ModelManager(QObject):
             self.new_model_status.emit(self.tr("No model selected."))
             return
 
-        # Check and get model id
+        # Check and get model id. A custom entry can point at a built-in
+        # model's own config file; prefer the built-in entry so that model
+        # can still be downloaded.
         model_id = None
         for i, model_config in enumerate(self.model_configs):
-            if model_config["config_file"] == config_file:
+            if model_config["config_file"] != config_file:
+                continue
+            if not model_config.get("is_custom_model", False):
                 model_id = i
                 break
+            if model_id is None:
+                model_id = i
         if model_id is None:
             self._report_model_load_error(
                 self.tr("Error in loading model: Invalid model name.")
@@ -326,9 +396,7 @@ class ModelManager(QObject):
                     ).format(download_url=ellipsis_download_url, percent=percent)
                 )
 
-            urllib.request.urlretrieve(
-                download_url, zip_model_path, reporthook=_progress
-            )
+            download_file(download_url, zip_model_path, reporthook=_progress)
         except Exception as e:  # noqa
             print(f"Could not download {download_url}: {e}")
             self.new_model_status.emit(f"Could not download {download_url}")
@@ -365,18 +433,37 @@ class ModelManager(QObject):
         """Download and extract a model from model config"""
         config_file = model_config["config_file"]
         extract_dir = os.path.dirname(config_file)
+        # The folder below is deleted and replaced, so only built-in models
+        # stored in the managed models folder may be downloaded.
+        if model_config.get("is_custom_model", False):
+            raise ValueError(self.tr("Custom models cannot be downloaded."))
+        if not is_inside_dir(extract_dir, get_models_dir()):
+            raise ValueError(
+                self.tr("Refusing to download a model outside the models folder.")
+            )
+        # What to download comes from the bundled catalog only; the config
+        # file on disk may have been edited or replaced.
+        catalog_model = get_catalog_model(config_file)
+        if catalog_model is None:
+            raise ValueError(self.tr("Only built-in models can be downloaded."))
         # Check if model is already downloaded
         if not os.path.exists(config_file):
             raise ValueError(self.tr("Error in loading config file."))
         with open(config_file, encoding="utf-8-sig") as f:
             model_config = yaml.safe_load(f)
-        if model_config.get("has_downloaded", False):
+        if isinstance(model_config, dict) and model_config.get("has_downloaded"):
             return
 
         # Download model
+        model_config = catalog_model
         download_url = model_config.get("download_url", None)
         if not download_url:
             raise ValueError(self.tr("Missing download_url in config file."))
+        if (
+            not isinstance(download_url, str)
+            or urllib.parse.urlsplit(download_url).scheme.lower() != "https"
+        ):
+            raise ValueError(self.tr("Model download_url must use https://."))
 
         tmp_dir = tempfile.mkdtemp()
         model_folder = None
@@ -421,7 +508,8 @@ class ModelManager(QObject):
             # Download, extract, and initialize under one error boundary. An
             # invalid archive or partially downloaded model must not escape the
             # Qt worker slot and strand its thread.
-            if not model_config.get("has_downloaded", True):
+            is_custom_model = model_config.get("is_custom_model", False)
+            if not is_custom_model and not model_config.get("has_downloaded", True):
                 model_config = self._download_and_extract_model(model_config)
                 if model_config is None:
                     return
