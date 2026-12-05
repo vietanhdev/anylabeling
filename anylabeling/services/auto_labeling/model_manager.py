@@ -316,12 +316,18 @@ class ModelManager(QObject):
             self.new_model_status.emit(self.tr("No model selected."))
             return
 
-        # Check and get model id
+        # Check and get model id. A custom entry can point at a built-in
+        # model's own config file; prefer the built-in entry so that model
+        # can still be downloaded.
         model_id = None
         for i, model_config in enumerate(self.model_configs):
-            if model_config["config_file"] == config_file:
+            if model_config["config_file"] != config_file:
+                continue
+            if not model_config.get("is_custom_model", False):
                 model_id = i
                 break
+            if model_id is None:
+                model_id = i
         if model_id is None:
             self._report_model_load_error(
                 self.tr("Error in loading model: Invalid model name.")

@@ -307,5 +307,70 @@ class TestBuiltInModelThroughUI(CustomModelUITestBase):
         self.assertEqual(self.message_boxes, [])
 
 
+class TestCustomEntryForBuiltInConfig(CustomModelUITestBase):
+    """A custom entry may point at a built-in model's own config.yaml.
+
+    Loading it must not stop the built-in model from being downloaded.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.builtin = next(
+            m
+            for m in self.widget.model_manager.get_model_configs()
+            if not m["is_custom_model"]
+            and m["type"] == "yolov8"
+            and m["download_url"].endswith(".zip")
+        )
+        self.model_dir = os.path.dirname(self.builtin["config_file"])
+        self.archive_files = {
+            "model/config.yaml": yaml.safe_dump(
+                {k: self.builtin[k] for k in ("type", "name", "display_name")}
+            ),
+            "model/FROM_ZIP.txt": "marker\n",
+        }
+
+    def assert_builtin_downloaded(self):
+        self.assertEqual(self.download_urls, [self.builtin["download_url"]])
+        self.assertTrue(os.path.isfile(os.path.join(self.model_dir, "FROM_ZIP.txt")))
+        with open(self.builtin["config_file"], encoding="utf-8") as f:
+            self.assertIs(yaml.safe_load(f)["has_downloaded"], True)
+        self.assertTrue(os.path.isfile(self.decoy))
+        self.assertTrue(self.widget.model_select_combobox.isEnabled())
+        self.assertEqual(self.message_boxes, [])
+
+    def test_loading_builtin_config_as_custom_model_still_downloads(self):
+        self.pick_custom_model_in_ui(self.builtin["config_file"])
+        self.wait_for_model_loaded()
+
+        self.assert_builtin_downloaded()
+
+    def test_saved_custom_entry_for_builtin_config_does_not_block_download(self):
+        # An entry like this may already be in ~/.anylabelingrc.
+        with open(self.builtin["config_file"], encoding="utf-8") as f:
+            entry = yaml.safe_load(f)
+        entry.update(config_file=self.builtin["config_file"], last_used=time.time())
+        config = anylabeling_config.get_config()
+        config["custom_models"] = [entry]
+        anylabeling_config.save_config(config)
+        # Simulate a restart reading the saved list.
+        self.widget.model_manager.load_model_configs()
+
+        combobox = self.widget.model_select_combobox
+        indexes = [
+            i
+            for i in range(combobox.count())
+            if combobox.itemData(i) == self.builtin["config_file"]
+        ]
+        texts = sorted(combobox.itemText(i) for i in indexes)
+        display_name = self.builtin["display_name"]
+        self.assertEqual(texts, [f"(User) {display_name}", display_name])
+        builtin_index = next(i for i in indexes if combobox.itemText(i) == display_name)
+        combobox.setCurrentIndex(builtin_index)
+        self.wait_for_model_loaded()
+
+        self.assert_builtin_downloaded()
+
+
 if __name__ == "__main__":
     unittest.main()
