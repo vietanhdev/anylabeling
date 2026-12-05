@@ -16,7 +16,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import yaml
-from PyQt6 import QtWidgets
+from PyQt6 import QtCore, QtWidgets
 
 import anylabeling.config as anylabeling_config
 from anylabeling.views.labeling.widgets.auto_labeling import auto_labeling
@@ -66,6 +66,13 @@ class CustomModelUITestBase(unittest.TestCase):
         self.home = os.path.join(self.root, "home")
         os.makedirs(self.home)
         for patcher in (
+            # Other test modules replace QCoreApplication.translate with a
+            # two-argument lambda at import time; uic calls it with three.
+            mock.patch.object(
+                QtCore.QCoreApplication,
+                "translate",
+                staticmethod(lambda context, text, *args: text),
+            ),
             mock.patch.dict(os.environ, {"HOME": self.home, "USERPROFILE": self.home}),
             mock.patch.object(
                 anylabeling_config,
