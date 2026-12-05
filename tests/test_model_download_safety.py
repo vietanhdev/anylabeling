@@ -190,6 +190,19 @@ class TestDownloadAndExtractGuards(ModelDownloadSafetyTestBase):
                 self.assert_refused({"config_file": path}, self.user_dir)
                 self.assertTrue(os.path.isfile(self.decoy))
 
+    def test_refuses_sibling_folder_with_models_prefix(self):
+        # A plain string-prefix check would wrongly accept "models-evil".
+        sibling = os.path.join(self.home, "anylabeling_data", "models-evil")
+        for folder in (sibling, os.path.join(sibling, "builtin")):
+            with self.subTest(folder=folder):
+                os.makedirs(folder, exist_ok=True)
+                config_file = self.write_yaml(
+                    os.path.join(folder, "config.yaml"),
+                    "name: x\nhas_downloaded: false\n"
+                    "download_url: https://example.invalid/model.zip\n",
+                )
+                self.assert_refused({"config_file": config_file}, folder)
+
     def test_refuses_models_dir_itself(self):
         self.write_yaml(
             os.path.join(self.models_dir, "config.yaml"),
@@ -263,6 +276,34 @@ class TestDownloadAndExtractGuards(ModelDownloadSafetyTestBase):
         self.assertTrue(
             os.path.isfile(os.path.join(os.path.dirname(config_file), "m.onnx"))
         )
+
+
+class TestLoadModelSkipsDownloadForCustomModels(ModelDownloadSafetyTestBase):
+    def test_load_model_gate_alone_keeps_custom_model_out_of_download(self):
+        # has_downloaded is deliberately left False here, so only the
+        # is_custom_model check in _load_model() stands between this config
+        # and the download step.
+        with patch.object(ModelManager, "load_model_configs"):
+            manager = ModelManager()
+        manager.model_configs = [
+            {
+                "type": "yolov8",
+                "name": "custom",
+                "display_name": "Custom",
+                "config_file": os.path.join(self.user_dir, "custom.yaml"),
+                "is_custom_model": True,
+                "has_downloaded": False,
+            }
+        ]
+        with (
+            patch.object(manager, "_download_and_extract_model") as download,
+            patch(f"{MODULE}.ModelRegistry.get", return_value=MagicMock()),
+        ):
+            result = manager._load_model(0)
+
+        download.assert_not_called()
+        self.assertIsNotNone(result)
+        self.assertTrue(os.path.isfile(self.decoy))
 
 
 class TestDownloadFileRedirects(ModelDownloadSafetyTestBase):
