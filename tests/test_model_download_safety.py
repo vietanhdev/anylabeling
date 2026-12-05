@@ -17,6 +17,8 @@ from anylabeling.services.auto_labeling.model_manager import (
     HttpsOnlyRedirectHandler,
     ModelManager,
     download_file,
+    get_models_dir,
+    is_inside_dir,
 )
 
 MODULE = "anylabeling.services.auto_labeling.model_manager"
@@ -145,7 +147,7 @@ class TestCustomModelCannotDownload(ModelDownloadSafetyTestBase):
         self.assertIsNotNone(result)
 
 
-class TestDownloadAndExtractGuards(ModelDownloadSafetyTestBase):
+class ManagedModelsTestBase(ModelDownloadSafetyTestBase):
     def setUp(self):
         super().setUp()
         with patch.object(ModelManager, "load_model_configs"):
@@ -174,6 +176,8 @@ class TestDownloadAndExtractGuards(ModelDownloadSafetyTestBase):
         self.assertTrue(os.path.isfile(os.path.join(folder, "config.yaml")))
         self.assertFalse(os.path.exists(os.path.join(folder, "FROM_ZIP.txt")))
 
+
+class TestDownloadAndExtractGuards(ManagedModelsTestBase):
     def test_refuses_folder_outside_models_dir(self):
         config_file = self.write_yaml(
             os.path.join(self.user_dir, "config.yaml"),
@@ -276,6 +280,127 @@ class TestDownloadAndExtractGuards(ModelDownloadSafetyTestBase):
         self.assertTrue(
             os.path.isfile(os.path.join(os.path.dirname(config_file), "m.onnx"))
         )
+
+
+class TestModelsDirContainmentAcrossPlatforms(ManagedModelsTestBase):
+    """Containment checks that depend on how each OS spells paths."""
+
+    OUTSIDE = "outside the models folder"
+
+    def assert_refused_as_outside(self, config_file, folder):
+        before = sorted(os.listdir(folder))
+        with (
+            patch(f"{MODULE}.download_file") as download,
+            patch(f"{MODULE}.snapshot_download") as snapshot_download,
+        ):
+            with self.assertRaisesRegex(ValueError, self.OUTSIDE):
+                self.manager._download_and_extract_model({"config_file": config_file})
+        download.assert_not_called()
+        snapshot_download.assert_not_called()
+        self.assertEqual(sorted(os.listdir(folder)), before)
+
+    def write_outside_config(self):
+        return self.write_yaml(
+            os.path.join(self.user_dir, "config.yaml"),
+            "name: x\nhas_downloaded: false\n"
+            "download_url: https://example.invalid/model.zip\n",
+        )
+
+    def assert_download_accepted(self, config_file):
+        extracted = os.path.join(tempfile.mkdtemp(dir=self.root), "model")
+        os.makedirs(extracted)
+        self.write_yaml(os.path.join(extracted, "config.yaml"), "name: builtin\n")
+        self.write_yaml(os.path.join(extracted, "FROM_ZIP.txt"), "marker\n")
+        with patch.object(self.manager, "download_zip", return_value=extracted) as dl:
+            result = self.manager._download_and_extract_model(
+                {"config_file": config_file}
+            )
+        dl.assert_called_once()
+        self.assertIs(result["has_downloaded"], True)
+        self.assertTrue(
+            os.path.isfile(os.path.join(os.path.dirname(config_file), "FROM_ZIP.txt"))
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows paths are case-insensitive")
+    def test_windows_case_insensitive_paths(self):
+        # Folders that do not exist yet keep the case they are written in
+        # after realpath(), so only normcase() makes these comparisons work.
+        base = os.path.join(self.root, "case")
+        models_dir = os.path.join(base, "anylabeling_data", "models")
+        upper = os.path.join(base, "ANYLABELING_DATA", "MODELS")
+        self.assertTrue(is_inside_dir(os.path.join(upper, "builtin"), models_dir))
+        self.assertTrue(is_inside_dir(os.path.join(models_dir, "builtin"), upper))
+        for outside in (
+            upper,
+            os.path.join(base, "ANYLABELING_DATA", "builtin"),
+            os.path.join(base, "ANYLABELING_DATA", "MODELS-evil", "builtin"),
+            os.path.join(self.root, "CASE-other", "anylabeling_data", "models", "x"),
+        ):
+            with self.subTest(outside=outside):
+                self.assertFalse(is_inside_dir(outside, models_dir))
+
+        # The real managed folder, addressed with different letter case.
+        config_file = self.managed_config("https://example.invalid/model.zip")
+        self.assert_download_accepted(config_file.upper())
+        self.assertTrue(os.path.isfile(self.decoy))
+        self.assert_refused_as_outside(
+            self.write_outside_config().upper(), self.user_dir
+        )
+
+    def test_refuses_when_paths_have_no_common_root(self):
+        # os.path.commonpath raises ValueError for paths on different
+        # Windows drives; simulate that on every OS.
+        config_file = self.managed_config("https://example.invalid/model.zip")
+        model_dir = os.path.dirname(config_file)
+        no_common_root = ValueError("Paths don't have the same drive")
+        with patch(f"{MODULE}.os.path.commonpath", side_effect=no_common_root):
+            self.assertFalse(is_inside_dir(model_dir, self.models_dir))
+            self.assert_refused_as_outside(config_file, model_dir)
+        self.assertEqual(os.listdir(model_dir), ["config.yaml"])
+
+    @unittest.skipUnless(os.name == "nt", "drive letters exist only on Windows")
+    def test_windows_other_drive_is_refused(self):
+        drive = os.path.splitdrive(os.path.realpath(get_models_dir()))[0].upper()
+        other = "Y:" if drive == "Z:" else "Z:"
+        other_dir = other + "\\anylabeling_data\\models\\builtin"
+        self.assertFalse(is_inside_dir(other_dir, get_models_dir()))
+        with (
+            patch(f"{MODULE}.download_file") as download,
+            self.assertRaisesRegex(ValueError, self.OUTSIDE),
+        ):
+            self.manager._download_and_extract_model(
+                {"config_file": other_dir + "\\config.yaml"}
+            )
+        download.assert_not_called()
+
+    def test_models_dir_reached_through_symlinked_parent(self):
+        # Like /var -> /private/var on macOS: HOME itself is a symlink.
+        home_link = os.path.join(self.root, "home_link")
+        try:
+            os.symlink(self.home, home_link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not available")
+        env = patch.dict(os.environ, {"HOME": home_link, "USERPROFILE": home_link})
+        env.start()
+        self.addCleanup(env.stop)
+        self.assertEqual(
+            get_models_dir(), os.path.join(home_link, "anylabeling_data", "models")
+        )
+
+        real_config = self.managed_config("https://example.invalid/model.zip")
+        link_config = os.path.join(
+            get_models_dir(), "builtin", os.path.basename(real_config)
+        )
+        for config_file in (link_config, real_config):
+            with self.subTest(config_file=config_file):
+                self.assertTrue(
+                    is_inside_dir(os.path.dirname(config_file), get_models_dir())
+                )
+        self.assert_download_accepted(link_config)
+
+        self.assert_refused_as_outside(self.write_outside_config(), self.user_dir)
+        self.assertFalse(is_inside_dir(home_link, get_models_dir()))
+        self.assertTrue(os.path.isfile(self.decoy))
 
 
 class TestLoadModelSkipsDownloadForCustomModels(ModelDownloadSafetyTestBase):
