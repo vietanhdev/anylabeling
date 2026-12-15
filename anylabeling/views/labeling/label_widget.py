@@ -1969,6 +1969,8 @@ class LabelingWidget(LabelDialog):
         else:
             self.canvas.undo_last_line()
             self.canvas.shapes_backups.pop()
+            if self.canvas.create_mode == "rectangle" and not self.canvas.is_auto_labeling:
+                self.canvas.undo_last_point()
 
     def scroll_request(self, delta, orientation):
         units = -delta * 0.1  # natural scroll
